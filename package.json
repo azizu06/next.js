@@ -169,7 +169,8 @@
     "ci:test-turbopack-prod:9": "bash scripts/vercel-ci/run-test.sh turbopack-prod 20.9.0 9/12",
     "ci:test-turbopack-prod:10": "bash scripts/vercel-ci/run-test.sh turbopack-prod 20.9.0 10/12",
     "ci:test-turbopack-prod:11": "bash scripts/vercel-ci/run-test.sh turbopack-prod 20.9.0 11/12",
-    "ci:test-turbopack-prod:12": "bash scripts/vercel-ci/run-test.sh turbopack-prod 20.9.0 12/12"
+    "ci:test-turbopack-prod:12": "bash scripts/vercel-ci/run-test.sh turbopack-prod 20.9.0 12/12",
+    "ci:retry-probe": "node scripts/vercel-ci/retry-probe.mjs a"
   },
   "peerDependencies": {
     "@next/mcp": "workspace:*",
