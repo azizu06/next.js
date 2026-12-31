@@ -3325,8 +3325,18 @@
     "//#ci:retry-probe": {
       "inputs": ["scripts/vercel-ci/retry-probe.mjs"],
       "outputs": [],
-      "passThroughEnv": ["TURBO_TOKEN", "TURBO_TEAM", "TURBO_API"],
       "tags": ["ci", "ci:oidc:token", "ci:cpus:2"]
+    },
+    "//#ci:retry-record": {
+      "inputs": ["scripts/vercel-ci/retry-record.mjs"],
+      "outputs": [".retry-probe/**"],
+      "env": [
+        "RETRY_PROBE_EXPERIMENT",
+        "RETRY_PROBE_RECORD",
+        "RETRY_PROBE_SCOPE",
+        "RETRY_PROBE_FILE"
+      ],
+      "passThroughEnv": ["RETRY_PROBE_LABEL", "RETRY_PROBE_MODE"]
     }
   },
   "ui": "tui"

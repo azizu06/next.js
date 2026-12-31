@@ -1,155 +1,153 @@
-// Throwaway experiment, not for merging: can a failed CI task leave a small
-// record in the Remote Cache that a rerun of the same task can read?
-//
-// Usage: node scripts/vercel-ci/retry-probe.mjs <branch-label>
+// Throwaway experiment, not for merging: can a nested Turbo task that succeeds
+// inside a failing CI task leave a small record that a rerun restores?
 //
 // Every attempt does the same thing and always exits non-zero, so that the run
-// stays failed and can be rerun. Never print tokens or raw response bodies.
+// stays failed and can be rerun. Never print tokens or raw nested output.
 
-import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { readFileSync, rmSync } from 'node:fs'
+import { setTimeout as sleep } from 'node:timers/promises'
 
-const EXPERIMENT = 'nextjs-ci-retry-probe-v1'
-const PRINTED_CLAIMS = ['invocation_id', 'ref', 'task', 'repository']
-const CACHE_STATES = ['disabled', 'enabled', 'over_limit', 'paused']
-const REQUEST_TIMEOUT_MS = Number(process.env.RETRY_PROBE_TIMEOUT_MS) || 15_000
-
-const label = process.argv[2]
-// Fixed for the experiment and shared by both branches. It is not derived from
-// TURBO_HASH, so it can't match the artifact of a real task.
-const key = createHash('sha256').update(EXPERIMENT).digest('hex').slice(0, 32)
+const EXPERIMENT = 'nextjs-ci-retry-probe-v2'
+const RECORD_FILE = '.retry-probe/record.json'
+// The branches have identical files, so that nested hashes match. Only the
+// (unhashed) label tells their records apart.
+const LABELS = {
+  'refs/heads/fleet/ci-retry-probe-a': 'a',
+  'refs/heads/fleet/ci-retry-probe-b': 'b',
+}
+const READBACK_ATTEMPTS = 3
+const READBACK_DELAY_MS = Number(process.env.RETRY_PROBE_DELAY_MS) || 3_000
+const NESTED_TIMEOUT_MS = 60_000
 
 const log = (name, value) => console.log(`probe: ${name}=${value}`)
 
-function printIdentity() {
-  log('label', label)
-  log('key', key)
-  log('turbo_hash', process.env.TURBO_HASH || 'missing')
-
-  const token = process.env.VERCEL_OIDC_TOKEN
-  if (!token) {
-    log('oidc', 'missing')
-    return
-  }
-  let claims
+function readClaims() {
   try {
-    claims = JSON.parse(
-      Buffer.from(token.split('.')[1], 'base64url').toString('utf8')
-    )
+    const payload = process.env.VERCEL_OIDC_TOKEN.split('.')[1]
+    return JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) ?? {}
   } catch {
     // The error message could quote part of the token.
-    log('oidc', 'malformed')
-    return
-  }
-  log('oidc', 'present')
-  for (const claim of PRINTED_CLAIMS) {
-    log(`oidc.${claim}`, claims?.[claim] ?? 'missing')
+    return {}
   }
 }
 
-function createClient() {
-  const missing = ['TURBO_API', 'TURBO_TOKEN', 'TURBO_TEAM'].filter(
-    (name) => !process.env[name]
-  )
-  if (missing.length > 0) {
-    log('store', `missing ${missing.join(',')}`)
-    return null
-  }
-
-  const { TURBO_API, TURBO_TOKEN, TURBO_TEAM } = process.env
-  const teamParam = TURBO_TEAM.startsWith('team_') ? 'teamId' : 'slug'
-
-  return async (method, path, body) => {
-    const url = new URL(`${TURBO_API.replace(/\/$/, '')}/v8/artifacts/${path}`)
-    url.searchParams.set(teamParam, TURBO_TEAM)
-    try {
-      const response = await fetch(url, {
-        method,
-        body,
-        headers: {
-          authorization: `Bearer ${TURBO_TOKEN}`,
-          ...(body && { 'content-type': 'application/octet-stream' }),
-        },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      })
-      return { status: response.status, text: await response.text() }
-    } catch (error) {
-      return { status: 0, error: error.cause?.code || error.name }
-    }
-  }
-}
-
-function parseJson(text) {
+function readRecord(name) {
+  let content
   try {
-    return JSON.parse(text)
+    content = readFileSync(RECORD_FILE, 'utf8')
   } catch {
     return null
   }
+  try {
+    const { experiment, record, label } = JSON.parse(content)
+    if (
+      experiment === EXPERIMENT &&
+      record === name &&
+      Object.values(LABELS).includes(label)
+    ) {
+      return `found label=${label}`
+    }
+  } catch {}
+  return 'error unexpected content'
 }
 
-/** Returns true only when the store definitely has no marker. */
-async function lookUp(request, step) {
-  const { status, text, error } = await request('GET', key)
-  if (status === 404) {
-    log(step, 'miss')
-    return true
+function runNested({ name, scope, label, mode }) {
+  rmSync(RECORD_FILE, { force: true })
+
+  const env = {
+    ...process.env,
+    RETRY_PROBE_EXPERIMENT: EXPERIMENT,
+    RETRY_PROBE_RECORD: name,
+    RETRY_PROBE_SCOPE: scope,
+    RETRY_PROBE_FILE: RECORD_FILE,
+    RETRY_PROBE_LABEL: label,
+    RETRY_PROBE_MODE: mode,
   }
-  if (status === 401 || status === 403) {
-    log(step, `denied status=${status}`)
-  } else if (status !== 200) {
-    log(step, `error status=${status}${error ? ` code=${error}` : ''}`)
-  } else {
-    const marker = parseJson(text)
-    const isMarker =
-      marker?.experiment === EXPERIMENT &&
-      typeof marker.label === 'string' &&
-      /^[a-z]$/.test(marker.label)
-    log(
-      step,
-      isMarker ? `found label=${marker.label}` : 'found unexpected content'
-    )
+  delete env.VERCEL_OIDC_TOKEN
+
+  const start = Date.now()
+  const result = spawnSync(
+    'turbo',
+    [
+      'run',
+      'ci:retry-record',
+      // Leaving out `local` disables the local cache: a hit is a remote hit.
+      `--cache=remote:${mode === 'write' ? 'rw' : 'r'}`,
+      '--output-logs=full',
+      '--ui=stream',
+    ],
+    { env, encoding: 'utf8', timeout: NESTED_TIMEOUT_MS }
+  )
+  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`
+  const [, cache = 'unknown', hash = 'unknown'] =
+    output.match(/cache (hit|miss)[^\n]*? ([0-9a-f]{16})\b/) ?? []
+
+  const isRemoteEnabled = /remote caching enabled/i.test(output)
+
+  return {
+    exitCode: result.status,
+    cache,
+    isRemoteEnabled,
+    details: [
+      `cache=${cache}`,
+      `hash=${hash}`,
+      `remote=${isRemoteEnabled ? 'enabled' : 'not-enabled'}`,
+      `warnings=${(output.match(/WARNING/g) ?? []).length}`,
+      `ms=${Date.now() - start}`,
+      ...(output.includes('oidc token is visible') ? ['oidc-visible'] : []),
+      ...(result.error ? [`error=${result.error.code}`] : []),
+    ].join(' '),
   }
-  return false
+}
+
+/**
+ * Returns true only for a miss while Turbo reports a working remote cache. Turbo
+ * itself reports a failed download as a miss, so that can't be told apart here.
+ */
+function lookUp(record, step) {
+  const nested = runNested({ ...record, mode: 'lookup' })
+  const found = nested.cache === 'hit' ? readRecord(record.name) : null
+  const isMiss =
+    nested.isRemoteEnabled && nested.cache === 'miss' && nested.exitCode === 1
+  log(
+    `${record.name}.${step}`,
+    `${found ?? (isMiss ? 'miss' : 'error')} ${nested.details}`
+  )
+  return isMiss
+}
+
+async function probe(record) {
+  if (!lookUp(record, 'lookup')) return
+
+  const { exitCode, details } = runNested({ ...record, mode: 'write' })
+  log(`${record.name}.write`, `exit=${exitCode} ${details}`)
+
+  for (let attempt = 1; attempt <= READBACK_ATTEMPTS; attempt++) {
+    if (attempt > 1) await sleep(READBACK_DELAY_MS)
+    if (!lookUp(record, `readback${attempt}`)) return
+  }
 }
 
 async function main() {
-  printIdentity()
+  const { ref, invocation_id: runId } = readClaims()
+  const label = Object.hasOwn(LABELS, ref) ? LABELS[ref] : undefined
+  const hasRunId = typeof runId === 'string' && /^\w+$/.test(runId)
 
-  const request = createClient()
-  if (!request) return
+  log('label', label ?? 'unknown')
+  log('invocation_id', hasRunId ? runId : 'missing')
+  log('turbo_hash', process.env.TURBO_HASH || 'missing')
+  if (!label || !hasRunId) return
 
-  const cache = await request('GET', 'status')
-  const info = parseJson(cache.text)
-  // Only print documented values, never arbitrary response content.
-  const state = CACHE_STATES.includes(info?.status) ? info.status : 'unknown'
-  const readOnly = typeof info?.readOnly === 'boolean' ? info.readOnly : 'unset'
-  log(
-    'cache_status',
-    `status=${cache.status} state=${state} readOnly=${readOnly}`
-  )
-
-  if (!(await lookUp(request, 'lookup'))) return
-
-  const upload = await request(
-    'PUT',
-    key,
-    JSON.stringify({ experiment: EXPERIMENT, label })
-  )
-  log(
-    'upload',
-    `status=${upload.status}${upload.error ? ` code=${upload.error}` : ''}`
-  )
-  // A read-only cache policy accepts uploads and discards them, so only a
-  // successful read-back shows that the marker was stored.
-  await lookUp(request, 'readback')
+  await probe({ name: 'shared', scope: 'shared', label })
+  await probe({ name: 'run-scoped', scope: runId, label })
 }
 
 try {
-  if (!/^[a-z]$/.test(label ?? '')) {
-    throw new TypeError('expected a one-letter branch label')
-  }
   await main()
 } catch (error) {
   log('crashed', error.name)
 }
+rmSync(RECORD_FILE, { force: true })
 console.log('probe: done, failing on purpose')
 process.exitCode = 1
